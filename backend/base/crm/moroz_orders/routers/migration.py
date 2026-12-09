@@ -1,6 +1,7 @@
 """Stage Core snapshots against pre-matched FARA sales, with no external sends."""
 
 import json
+from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 from typing import Annotated, Literal
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, PositiveInt, StringConstraints
 
 from backend.base.crm.auth_token.app import AuthTokenApp
+from backend.base.crm.users.models.users import SYSTEM_USER_ID
 from .orders import with_sale
 
 router_private = APIRouter(
@@ -72,6 +74,20 @@ TelegramUserKey = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,15}$"
 MaxUserKey = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,18}$")]
 
 
+class SupportEntry(BaseModel, extra="forbid"):
+    source_key: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+    direction: Literal["incoming", "outgoing"]
+    timestamp: Annotated[int, Field(ge=946684800, le=4102444800)]
+    text: Annotated[str, StringConstraints(min_length=1, max_length=16000)]
+
+
+class SupportHistory(BaseModel, extra="forbid"):
+    lead_id: PositiveInt
+    channel_id: PositiveInt
+    external_chat_key: ExternalKey
+    entries: list[SupportEntry] = Field(min_length=1, max_length=100)
+
+
 class RestoreTelegramRoute(BaseModel, extra="forbid"):
     channel_id: PositiveInt
     external_chat_key: TelegramUserKey
@@ -130,7 +146,7 @@ async def resolve_route(models, lead_id, channel_id, external_chat_key):
     )
     if not connector or connector.type not in ("telegram", "max_bot"):
         reject("MOROZ_MIGRATION_CONNECTOR_UNKNOWN")
-    lead = await models.lead.search_one(
+    lead = await models.lead.sudo().search_one(
         filter=[("id", "=", lead_id), ("active", "=", True), ("connector_id", "=", connector.id)],
         fields=["id", "partner_id", "user_id", "company_id", "name", "notes"],
     )
@@ -327,56 +343,111 @@ async def migrate(request, body, apply):
 
 @router_private.post("/restore-telegram-route")
 async def restore_telegram_route(request: Request, body: RestoreTelegramRoute):
-    return await restore_route(request, body.channel_id, "telegram", body.external_chat_key, body.external_chat_key)
+    request.state.session.check_system_admin()
+    return await restore_route(request.app.state.env, body.channel_id, "telegram",
+                               body.external_chat_key, body.external_chat_key)
 
 
 @router_private.post("/restore-max-route")
 async def restore_max_route(request: Request, body: RestoreMaxRoute):
-    return await restore_route(request, body.channel_id, "max_bot", body.external_chat_key, body.external_user_key)
-
-
-async def restore_route(request, channel_id, kind, key, user_key):
     request.state.session.check_system_admin()
-    env = request.app.state.env
+    return await restore_route(request.app.state.env, body.channel_id, "max_bot",
+                               body.external_chat_key, body.external_user_key)
+
+
+async def restore_route(env, channel_id, kind, key, user_key, *, active_only=False):
     models = env.models
     channel = await models.moroz_channel.sudo().search_one(
-        filter=[("id", "=", channel_id)], fields=["connector_id"],
+        filter=[("id", "=", channel_id)], fields=["connector_id", "active"],
     )
-    if not channel:
+    if not channel or (active_only and not channel.active):
         reject("MOROZ_MIGRATION_CHANNEL_UNKNOWN")
     connector = await models.chat_connector.sudo().search_one(
         filter=[("id", "=", channel.connector_id.id), ("type", "=", kind)],
-        fields=["id", "type", "name", "external_account_id", "contact_type_id", "lead_generation",
+        fields=["id", "type", "name", "active", "external_account_id", "contact_type_id", "lead_generation",
                 "lead_distribution", "lead_type", "lead_stage_id", "lead_set_date_deadline", "team_id"],
     )
-    if not connector or not connector.lead_generation or not connector.contact_type_id or user_key == str(connector.external_account_id):
+    if (not connector or (active_only and not connector.active) or not connector.lead_generation
+            or not connector.contact_type_id or user_key == str(connector.external_account_id)):
         reject("MOROZ_MIGRATION_CONNECTOR_UNKNOWN")
 
     async with env.apps.db.get_transaction() as db:
         await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                          (f"moroz:route:{connector.id}:{key}",))
-        _, contact, _ = await models.chat_external_account.find_or_create_for_webhook(
+        _, contact, _ = await models.chat_external_account.sudo().find_or_create_for_webhook(
             connector=connector, external_id=user_key, contact_value=user_key,
         )
         if not contact or not contact.partner_id or contact.user_id:
             reject("MOROZ_MIGRATION_CUSTOMER_MISMATCH")
         partner = contact.partner_id
-        existing = await models.chat_external_chat.find_by_id_or_address(key=key, connector_id=connector.id)
+        existing = await models.chat_external_chat.sudo().find_by_id_or_address(key=key, connector_id=connector.id)
         if not existing:
-            chat = await models.chat.get_or_create_partner_chat(partner.id, connector=connector)
+            chat = await models.chat.sudo().get_or_create_partner_chat(partner.id, connector=connector)
             outgoing = await models.chat_external_chat.sudo().search_one(
                 filter=[("connector_id", "=", connector.id), ("chat_id", "=", chat.id)], fields=["id"],
             )
             if outgoing:
                 reject("MOROZ_MIGRATION_CUSTOMER_MISMATCH")
-            await models.chat_external_chat.create_link(
+            await models.chat_external_chat.sudo().create_link(
                 external_id=key, connector_id=connector.id, chat_id=chat.id,
             )
-        lead = await models.lead.create_or_get_for_chat(connector=connector, partner=partner)
+        lead = await models.lead.sudo().create_or_get_for_chat(connector=connector, partner=partner)
         if not lead:
             reject("MOROZ_MIGRATION_CHAT_NOT_MATCHED")
         _, _, chat_id = await resolve_route(models, lead.id, channel_id, key)
         return {"lead_id": lead.id, "chat_id": chat_id}
+
+
+@router_private.post("/support-history")
+async def archive_support_history(request: Request, body: SupportHistory):
+    request.state.session.check_system_admin()
+    env = request.app.state.env
+    models = env.models
+    async with env.apps.db.get_transaction() as db:
+        lead, channel, chat_id = await resolve_route(models, body.lead_id, body.channel_id, body.external_chat_key)
+        await db.execute("SELECT pg_advisory_xact_lock(%s, %s)", (84152, chat_id))
+        lead, channel, confirmed = await resolve_route(models, body.lead_id, body.channel_id, body.external_chat_key)
+        if confirmed != chat_id:
+            reject("MOROZ_MIGRATION_CHAT_CHANGED")
+        connector = await models.chat_connector.sudo().search_one(
+            filter=[("id", "=", channel.connector_id.id)], fields=["id", "type"],
+        )
+
+        imported = 0
+        latest = None
+        support = models.moroz_support_message.sudo()
+        messages = models.chat_message.sudo()
+        for item in sorted(body.entries, key=lambda row: row.timestamp):
+            key = sha256(f"legacy-support:{item.source_key}".encode()).hexdigest()
+            timestamp = datetime.fromtimestamp(item.timestamp, timezone.utc)
+            outgoing = item.direction == "outgoing"
+            existing = await support.search_one(
+                filter=[("request_key", "=", key)], fields=["partner_id", "message_id", "archived_outgoing"],
+            )
+            if existing:
+                message = await messages.search_one(
+                    filter=[("id", "=", existing.message_id.id), ("chat_id", "=", chat_id),
+                            ("connector_id", "=", connector.id)], fields=["body", "create_datetime"],
+                )
+                if (not message or existing.partner_id.id != lead.partner_id.id or existing.archived_outgoing != outgoing
+                        or message.body != item.text or message.create_datetime != timestamp):
+                    reject("MOROZ_MIGRATION_SUPPORT_CONFLICT")
+                continue
+            message_id = await messages.create(payload=models.chat_message(
+                chat_id=chat_id, connector_id=connector.id, connector_type=connector.type, lead_id=lead.id,
+                message_type="comment", body=item.text, author_user_id=SYSTEM_USER_ID if outgoing else None,
+                author_partner_id=None if outgoing else lead.partner_id.id,
+                create_datetime=timestamp, update_datetime=timestamp,
+            ))
+            await support.create(payload=models.moroz_support_message(
+                request_key=key, partner_id=lead.partner_id.id, message_id=message_id, archived_outgoing=outgoing,
+            ))
+            latest = timestamp
+            imported += 1
+        if latest:
+            await db.execute("UPDATE chat SET last_message_date=greatest(last_message_date,%s) WHERE id=%s",
+                             (latest, chat_id))
+        return {"chat_id": chat_id, "imported": imported}
 
 
 @router_private.post("/prepare-sale")
