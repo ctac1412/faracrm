@@ -1,3 +1,4 @@
+import { useWorkspaceLayout } from '@/components/ModernTheme/ThemeContext';
 import { type ReactNode, lazy, Suspense, useDeferredValue } from 'react';
 import { Model } from './RouteModel';
 import { Fara } from './Fara';
@@ -5,6 +6,7 @@ import {
   Routes,
   Route,
   Navigate,
+  matchPath,
   useLocation,
   useNavigationType,
 } from 'react-router-dom';
@@ -156,10 +158,18 @@ const HomeRedirect = () => {
 // поймали бы suspend локально (показали бы свой спиннер) и удержания старого
 // экрана не случилось бы. Kanban/Gantt внутри ViewWrapper свой <Suspense>
 // сохраняют — это переключение ВИДА, а не навигация.
-const FaraRouters = ({ dashboard }: { dashboard?: ReactNode }) => {
+const FaraRouters = ({ dashboard }: {
+  dashboard?: ReactNode;
+}) => {
   const location = useLocation();
   const deferredLocation = useDeferredValue(location);
-  const isStale = location !== deferredLocation;
+  const workspaceLayout = useWorkspaceLayout();
+  // У заказа свой индикатор загрузки. Удержание списка оставляет его
+  // встроенную форму на экране после перехода на полный маршрут.
+  const orderRoute = matchPath('/sales/:id/*', location.pathname);
+  const showOrder = workspaceLayout && /^\d+$/.test(orderRoute?.params.id ?? '');
+  const activeLocation = showOrder ? location : deferredLocation;
+  const isStale = location !== activeLocation;
 
   // Тип навигации снимаем ЗДЕСЬ, снаружи <Routes location>: внутри него
   // react-router подменяет LocationContext и useNavigationType() всегда
@@ -178,7 +188,7 @@ const FaraRouters = ({ dashboard }: { dashboard?: ReactNode }) => {
       }}>
       <NavigationTypeContext.Provider value={navigationType}>
         <Suspense fallback={<PageLoader />}>
-          <Routes location={deferredLocation}>
+          <Routes location={activeLocation}>
             {/* Домашняя страница пользователя */}
             <Route path="/" element={<HomeRedirect />} />
             <Route path="/dashboard" element={dashboard} />
