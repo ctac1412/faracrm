@@ -29,9 +29,9 @@ export function useChatFilter() {
   const navigate = useNavigate();
 
   const folderId = params.get('folder_id');
-  const connectorId = params.get('connector_id');
+  const connectorId = params.get('bot') || params.get('connector_id');
   const filter: ChatFilter = {
-    section: parseSection(params),
+    section: params.has('bot') ? undefined : parseSection(params),
     folder_id: folderId ? Number(folderId) : undefined,
     chat_type:
       (params.get('chat_type') as ChatFilter['chat_type']) || undefined,
