@@ -1,4 +1,5 @@
 import { useWorkspaceLayout } from '@/components/ModernTheme/ThemeContext';
+import { workspacePath } from '@/fara_workspace/paths';
 import { type ReactNode, lazy, Suspense, useDeferredValue } from 'react';
 import { Model } from './RouteModel';
 import { Fara } from './Fara';
@@ -20,6 +21,7 @@ import type { RootState } from '@/store/store';
 // Ленивая загрузка кастомных страниц. React.lazy → компонент suspend-ится на
 // загрузке чанка, поэтому единственный <Suspense> в FaraRouters может удержать
 // старый экран на переходе (см. комментарий у FaraRouters).
+const Workspace = lazy(() => import('@/fara_workspace/Workspace'));
 const ChatBotsPage = lazy(() => import('@/fara_chat/components/ChatBotsPage'));
 const ChatPageComponent = lazy(() => import('@/fara_chat/components/ChatPage'));
 const TurnSettingsPageComponent = lazy(
@@ -158,8 +160,10 @@ const HomeRedirect = () => {
 // поймали бы suspend локально (показали бы свой спиннер) и удержания старого
 // экрана не случилось бы. Kanban/Gantt внутри ViewWrapper свой <Suspense>
 // сохраняют — это переключение ВИДА, а не навигация.
-const FaraRouters = ({ dashboard }: {
+const FaraRouters = ({ dashboard, workspaceEnabled = false, workspaceModels = [] }: {
   dashboard?: ReactNode;
+  workspaceEnabled?: boolean;
+  workspaceModels?: string[];
 }) => {
   const location = useLocation();
   const deferredLocation = useDeferredValue(location);
@@ -196,6 +200,12 @@ const FaraRouters = ({ dashboard }: {
             {/* Кастомные страницы */}
             <Route path="chat/*" element={<ChatPage />} />
             <Route path="chat-bots" element={<ChatBotsPage />} />
+            <Route path={workspacePath} element={workspaceEnabled
+              ? <Workspace availableModels={workspaceModels} />
+              : <Navigate to="/dashboard" replace />} />
+            {import.meta.env.DEV && new URLSearchParams(activeLocation.search).get('layout') === 'workspace' && (
+              <Route path="workspace" element={<Navigate to={workspacePath + activeLocation.search} replace />} />
+            )}
             <Route path="turn" element={<TurnSettingsPageComponent />} />
             <Route path="apps" element={<AppsPageComponent />} />
             <Route path="neurocreator" element={<Navigate to="/video_generation" replace />} />

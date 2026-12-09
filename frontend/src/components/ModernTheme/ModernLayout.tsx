@@ -1,8 +1,9 @@
+import { workspacePath } from '@/fara_workspace/paths';
 import { useEffect, useMemo, useState } from 'react';
 import { AppShell, Badge, Box, Flex, Group, NavLink, ScrollArea, ActionIcon, Menu, Tooltip, Stack, Divider, Button } from '@mantine/core';
 import { Link, matchPath, useLocation } from 'react-router-dom';
 import { useLocalStorage, useMediaQuery } from '@mantine/hooks';
-import { IconHome, IconLayoutSidebar, IconChevronLeft, IconCheck, IconPencil, IconChevronRight, IconLayoutSidebarFilled } from '@tabler/icons-react';
+import { IconHome, IconLayoutSidebar, IconChevronLeft, IconCheck, IconPencil, IconColumns2, IconChevronRight, IconLayoutSidebarFilled } from '@tabler/icons-react';
 
 import FaraRouters from '@/route/Routers';
 import Logo from '@/components/Logo';
@@ -128,10 +129,14 @@ export function ModernLayout() {
   const isInChat = matches('/chat');
   const chatSectionsInShell = isInChat && !workspace;
   const iconSidebar = workspace ? !workspaceExpanded : sidebar === 'icons';
+  const workspaceLabel = ru ? 'Рабочая область' : 'Workspace';
   const orderPage = matchPath('/sales/:id/*', location.pathname);
   const fullWidthWorkspacePage = workspace && (
-    /^\d+$/.test(orderPage?.params.id ?? '')
+    matches(workspacePath) || /^\d+$/.test(orderPage?.params.id ?? '')
   );
+  const workspaceItem: MenuGroup = {
+    type: 'group', id: 'workspace', label: workspaceLabel, Icon: IconColumns2, to: workspacePath,
+  };
   const sidebarVisibilityLabel = workspaceSidebarHidden
     ? (ru ? 'Показать сайдбар' : 'Show sidebar')
     : (ru ? 'Скрыть сайдбар' : 'Hide sidebar');
@@ -180,6 +185,7 @@ export function ModernLayout() {
                 trigger={workspace ? brandMark : undefined}
                 triggerClassName={workspace ? classes.workspaceBrand : undefined}
                 items={usesAppDrawer ? [
+                  ...(workspace ? [workspaceItem] : []),
                   { type: 'group', id: 'dashboard', label: homeLabel, Icon: IconHome, to: '/dashboard' },
                   ...menuItems,
                 ] : menuItems}
@@ -216,7 +222,7 @@ export function ModernLayout() {
             {workspace ? <>
               {workspaceSidebarHidden && (
                 <Group gap="xs" wrap="nowrap" visibleFrom="md">
-                  <AppLauncher items={menuItems} onSelectGroup={() => undefined}
+                  <AppLauncher items={[workspaceItem, ...menuItems]} onSelectGroup={() => undefined}
                     trigger={brandMark} triggerClassName={classes.workspaceBrand} />
                   <Tooltip label={sidebarVisibilityLabel}>
                     <ActionIcon size="lg" variant="default" aria-label={sidebarVisibilityLabel}
@@ -291,13 +297,21 @@ export function ModernLayout() {
               <Flex direction="column" pos="relative" w={sidebarWidth} style={{ flexShrink: 0, minHeight: 0 }}>
                 {workspace && (
                   <Group justify="center" h={60} className={classes.workspaceRailTop}>
-                    <AppLauncher items={menuItems} onSelectGroup={() => undefined}
+                    <AppLauncher items={[workspaceItem, ...menuItems]} onSelectGroup={() => undefined}
                       trigger={workspaceExpanded ? <Logo /> : brandMark}
                       triggerClassName={workspaceExpanded ? classes.workspaceWordmark : classes.workspaceBrand} />
                   </Group>
                 )}
                 <ScrollArea p="xs" style={{ flex: 1, minHeight: 0 }}>
                   <Stack component="nav" gap={4} aria-label={sidebarLabel} className={workspace && iconSidebar ? classes.workspaceIcons : undefined}>
+                    {workspace && (
+                      <Tooltip label={workspaceLabel} position="right" disabled={!iconSidebar}>
+                        <NavLink component={Link} to={workspacePath} active={matches(workspacePath)}
+                          aria-label={workspaceLabel} label={iconSidebar ? undefined : workspaceLabel}
+                          variant="filled" mih={40} style={{ borderRadius: 'var(--mantine-radius-md)' }}
+                          leftSection={<IconColumns2 size={20} />} />
+                      </Tooltip>
+                    )}
                     <Tooltip label={homeLabel} position="right" disabled={!iconSidebar}>
                       <NavLink component={Link} to="/dashboard" aria-label={homeLabel}
                         variant="filled" mih={40} style={{ borderRadius: 'var(--mantine-radius-md)' }}
@@ -411,6 +425,8 @@ export function ModernLayout() {
         <AppShell.Main className={classes.main} data-fara-print={workspace ? 'main' : undefined}>
           {workspace && <FaraPrint count={12} />}
           <FaraRouters
+            workspaceEnabled={workspace}
+            workspaceModels={appLinks.flatMap(({ links }) => links.map(link => link.split('?')[0].slice(1)))}
             dashboard={<Dashboard paths={appLinks.flatMap(({ to, links }) => to ? [to, ...links] : links)} />}
           />
         </AppShell.Main>
