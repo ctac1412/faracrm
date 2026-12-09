@@ -1,3 +1,4 @@
+import { workspacePath } from '@/fara_workspace/paths';
 import { useState } from 'react';
 import { ActionIcon, Button, Modal, Stack, Text, TextInput, Tooltip } from '@mantine/core';
 import { useDisclosure, useHotkeys } from '@mantine/hooks';
@@ -13,7 +14,8 @@ export function WorkspaceSearch({ groups }: { groups: MenuGroup[] }) {
   const label = ru ? 'Поиск по разделам CRM' : 'Search CRM sections';
   const [opened, { open, close }] = useDisclosure(false);
   const [query, setQuery] = useState('');
-  const links = [...groups.flatMap(group => [
+  const workspace = { label: ru ? 'Рабочая область' : 'Workspace', to: workspacePath };
+  const links = [workspace, ...groups.flatMap(group => [
     ...(group.to ? [{ ...group, to: group.to }] : []),
     ...(group.submenus ?? []).flatMap(item => item.type === 'category' ? item.submenus : [item]),
   ].map(item => ({ label: item.labelKey ? t(item.labelKey, { defaultValue: item.label }) : item.label, to: item.to })))];
