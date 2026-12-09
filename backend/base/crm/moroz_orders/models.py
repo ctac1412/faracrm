@@ -14,6 +14,11 @@ class MorozOrder(AuditMixin, DotModel):
         lambda: env.models.sale, required=True, unique=True, ondelete="restrict",
     )
     intake_key: str = Char(max_length=100, required=True, unique=True, copy=False)
+    migration_hold: bool = Boolean(default=False, copy=False)
+    migration_fingerprint: str | None = Char(max_length=64, private=True, copy=False)
+    migration_blockers: str | None = Text(private=True)
+    migration_stopped_provider_ref: str | None = Char(max_length=128, private=True, copy=False)
+    migration_release_ref: str | None = Char(max_length=128, private=True, copy=False)
     state: str = Selection(
         options=[
             ("story", "Выбор сюжета"), ("materials", "Ждём материалы"), ("payment", "Ждём оплату"),
@@ -62,6 +67,8 @@ class MorozOrder(AuditMixin, DotModel):
 class MorozStory(AuditMixin, DotModel):
     __table__ = "moroz_story"
 
+    catalog_key: str | None = Char(max_length=32, index=True)
+
     id: int = Integer(primary_key=True)
     code: str = Char(max_length=32, required=True, unique=True)
     name: str = Char(max_length=100, required=True)
@@ -81,12 +88,16 @@ class MorozStoryExample(AuditMixin, DotModel):
     id: int = Integer(primary_key=True)
     story_id: "MorozStory" = Many2one(lambda: env.models.moroz_story, required=True, index=True, ondelete="cascade")
     name: str = Char(max_length=100, required=True)
-    public_url: str = Char(max_length=500, required=True)
+    public_url: str | None = Char(max_length=500)
+    attachment_id: "Attachment | None" = Many2one(lambda: env.models.attachment, ondelete="set null")
     active: bool = Boolean(default=True)
 
 
 class MorozChannel(AuditMixin, DotModel):
     __table__ = "moroz_channel"
+
+    start_video: bool = Boolean(default=False)
+    catalog_key: str | None = Char(max_length=32, index=True)
 
     id: int = Integer(primary_key=True)
     name: str = Char(max_length=100, required=True)
@@ -138,6 +149,8 @@ class MorozVariant(AuditMixin, DotModel):
 
 class MorozBundle(AuditMixin, DotModel):
     __table__ = "moroz_bundle"
+
+    catalog_key: str | None = Char(max_length=32, index=True)
 
     id: int = Integer(primary_key=True)
     name: str = Char(max_length=100, required=True)
