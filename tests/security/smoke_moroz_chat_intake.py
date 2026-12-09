@@ -2,6 +2,7 @@
 
 import json
 import struct
+import sys
 import zlib
 import os
 import time
@@ -62,7 +63,7 @@ def qr_sample():
 
 
 
-def payment(stand, cash, operator, sale_id, event_path, event, account, stamp, suffix, kind, chat_id):
+def payment(stand, cash, operator, sale_id, event_path, event, account, stamp, suffix, kind, chat_id, amount=700):
     qr = qr_sample()
     file = {"name": "fixture-payment-qr.png", "mimetype": "image/png", "size": len(qr)}
     upload = stand.post("/attachments/uploads", file)
@@ -80,7 +81,7 @@ def payment(stand, cash, operator, sale_id, event_path, event, account, stamp, s
     assert stand.post(base + "/payment-qr", {"attachment_id": attachment}) == sent
     chat = stand.call(f"/chats/{chat_id}/messages")["data"]
     assert sum("по QR" in row.get("body", "") and bool(row.get("attachments")) for row in chat) == 1
-    proof = {"type": "confirm_payment", "amount": 700, "reference": f"fixture-{kind}-{suffix}"}
+    proof = {"type": "confirm_payment", "amount": amount, "reference": f"fixture-{kind}-{suffix}"}
     expect_error(403, lambda: operator.post(base + "/commands", proof))
     expect_error(409, lambda: cash.post(base + "/commands", proof))
     stand.post(event_path, event(6, account, stamp, photo=True))
@@ -92,13 +93,13 @@ def payment(stand, cash, operator, sale_id, event_path, event, account, stamp, s
     assert received["receipt_id"] and received["state"] == "payment"
     receipt, = stand.search("attachments", ["id", "public", "res_model", "res_id"], id=received["receipt_id"])
     assert receipt["public"] is False and receipt["res_model"] == "sales" and receipt["res_id"] == sale_id
-    expect_error(409, lambda: cash.post(base + "/commands", {**proof, "amount": 699}))
+    expect_error(409, lambda: cash.post(base + "/commands", {**proof, "amount": amount - 1}))
     paid = cash.post(base + "/commands", proof)
     assert paid["state"] == "paid"
     assert cash.post(base + "/commands", proof) == paid
     sale, = stand.search("sales", ["id", "amount_paid"], id=sale_id)
-    assert float(sale["amount_paid"]) == 700
-    print(f"{kind}: sale {sale_id}, QR sent once, private receipt {received['receipt_id']}, confirmed 700")
+    assert float(sale["amount_paid"]) == amount
+    print(f"{kind}: sale {sale_id}, QR sent once, private receipt {received['receipt_id']}, confirmed {amount}")
 
 
 
@@ -125,7 +126,7 @@ def max_bot(number, account, stamp, text=None, photo=False):
     }}
 
 
-def verify(stand, cash, operator, kind, event, story_code, suffix):
+def verify(stand, cash, operator, kind, event, story_code, suffix, agent=None, creative=False):
     contact, = stand.search("contact_type", ["id"], name=kind)
     webhook = uuid4().hex
     connector = stand.create("chat_connector", {
@@ -161,17 +162,90 @@ def verify(stand, cash, operator, kind, event, story_code, suffix):
     assert any("https://example.com/moroz.mp4" in row["body"] for row in replies)
     print(f"{kind}: one sale {sale_id}, one private photo, materials ready")
     payment(stand, cash, operator, sale_id, path, event, account, stamp, suffix, kind, order["chat_id"]["id"])
+    if agent:
+        production(stand, agent, operator, sale_id, order["chat_id"]["id"], kind, path, event, account, stamp, creative)
 
 
-def staff(stand, suffix, role_code):
+def production(stand, agent, operator, sale_id, chat_id, kind, event_path, event, account, stamp, creative):
+    base = f"/moroz-orders/by-sale/{sale_id}"
+    operator.post(base + "/commands", {"type": "start_production"})
+    material, = stand.search("attachments", ["id"], res_model="sales", res_id=sale_id, name="photo-1.png")
+    body = {
+        "provider": "minimax", "model": "MiniMax-H3", "request_id": str(uuid4()),
+        "prompt": "Synthetic video fixture", "material_id": material["id"],
+    }
+    if creative:
+        body.pop("material_id")
+        body.update(prompt="Fixture with approved frame and voice", options={"audio": True})
+        expect_error(409, lambda: agent.post(base + "/generations", body))
+        image = agent.post(base + "/generations", {
+            "provider": "minimax", "model": "image-01", "generation_type": "image",
+            "request_id": str(uuid4()), "prompt": "Synthetic frame",
+        })
+        assert image["status"] == "done", image
+        frame = operator.post(f"{base}/frames/{image['id']}", {})
+        voice_req = {"request_id": str(uuid4())}
+        voice = agent.post(base + "/voice-takes", voice_req)
+        assert agent.post(base + "/voice-takes", voice_req) == voice and voice["state"] == "ready"
+        for variant in (frame, voice):
+            published = stand.post(f"{base}/variants/{variant['id']}/publish", {})
+            assert published["publication"] == "sent", published
+            assert stand.post(f"{base}/variants/{variant['id']}/publish", {}) == published
+        stand.post(event_path, event(9, account, stamp, f"/frame {frame['id']}"))
+        expect_error(409, lambda: agent.post(base + "/generations", body))
+        stand.post(event_path, event(10, account, stamp, f"/voice {voice['id']}"))
+        picked = operator.call(base + "/variants")["data"]
+        assert {item["id"] for item in picked if item["selected"]} == {frame["id"], voice["id"]}
+        print(f"{kind}: client selected frame {frame['id']} and voice {voice['id']}")
+    started = agent.post(base + "/generations", body)
+    assert agent.post(base + "/generations", body)["id"] == started["id"]
+    expires = time.monotonic() + 90
+    while True:
+        job, = [item for item in operator.call(base + "/generations")["data"] if item["generation_type"] == "video"]
+        if job["status"] == "done":
+            break
+        assert job["status"] in ("running", "submitting") and time.monotonic() < expires, job
+        time.sleep(2)
+    assert job["id"] == started["id"]
+    path = f"{base}/generations/{job['id']}/accept"
+    ready = operator.post(path, {})
+    assert ready["state"] == "ready" and ready["result_id"]
+    assert operator.post(path, {}) == ready
+    private, = stand.search("attachments", ["public", "res_model", "res_id", "mimetype"], id=ready["result_id"])
+    assert not private["public"] and private["res_model"] == "sales" and private["res_id"] == sale_id
+    expect_error(409, lambda: stand.post(base + "/deliver-circle", {}))
+    delivered = stand.post(base + "/deliver", {})
+    assert delivered["state"] == "delivered" and delivered["delivery_state"] == "sent", delivered
+    assert stand.post(base + "/deliver", {}) == delivered
+    messages = stand.call(f"/chats/{chat_id}/messages")["data"]
+    outputs = [m for m in messages if "Ваше видео готово" in m.get("body", "")]
+    assert len(outputs) == 1 and outputs[0]["attachments"] and not outputs[0]["send_failed"]
+    circle = stand.post(base + "/deliver-circle", {})
+    assert circle["state"] == "delivered" and circle["circle_state"] == "sent", circle
+    assert stand.post(base + "/deliver-circle", {}) == circle
+    assert circle["circle_id"] != ready["result_id"]
+    square, = stand.search("attachments", ["name", "public", "res_model", "res_id", "mimetype"], id=circle["circle_id"])
+    assert square["name"] == "video-square.mp4" and square["res_id"] == sale_id and not square["public"]
+    circles = [m for m in stand.call(f"/chats/{chat_id}/messages")["data"]
+               if m.get("body") in ("Ваш видеокружок готов.", "Квадратная версия видео.")]
+    assert len(circles) == 1 and circles[0]["attachments"] and not circles[0]["send_failed"]
+    print(f"{kind}: one generation {job['id']}, private result, confirmed video and square delivery for sale {sale_id}")
+
+
+
+def staff(stand, suffix, role_code, *, generation=False):
     sales, = stand.search("roles", ["id"], code="sale_manager")
     role, = stand.search("roles", ["id"], code=role_code)
+    roles = [sales["id"], role["id"]]
+    if generation:
+        video, = stand.search("roles", ["id"], code="video_generation_operator")
+        roles.append(video["id"])
     login = f"fixture-{role_code}-{suffix}"
     password = "SyntheticOnly!23-" + uuid4().hex
     admin, = stand.search("users", ["lang_id"], login="admin")
     user = stand.create("users", {
         "name": login, "login": login, "lang_id": admin["lang_id"]["id"], "active": True, "is_admin": False,
-        "role_ids": {"set": [sales["id"], role["id"]]},
+        "role_ids": {"set": roles},
     })
     assert stand.post("/users/password_change", {"user_id": user, "password": password})["success"]
     return Stand(login, password)
@@ -183,16 +257,26 @@ def main():
     suffix = uuid4().hex[:6]
     cash = staff(stand, suffix, "moroz_order_cashier")
     operator = staff(stand, suffix, "moroz_order_operator")
+    agent = None
+    creative = "--creative" in sys.argv
+    if "--production" in sys.argv or creative:
+        stand.post("/apps/video_minimax/install", {})
+        config = stand.call("/video/minimax/configuration")
+        assert config["rehearsal"], "Production smoke must use the rehearsal transport"
+        stand.call("/video/minimax/configuration", {"api_key": "rehearsal-only"}, method="PUT")
+        agent = staff(stand, suffix + "-agent", "moroz_order_operator", generation=True)
     code = f"night-{suffix}"
     units = stand.post("/auto/uom/search", {"fields": ["id"], "limit": 1})["data"]
     product = stand.create("products", {"name": f"Fixture {suffix}", "type": "service",
                           "list_price": 700, "uom_id": units[0]["id"]})
     story = stand.create("moroz_story", {"code": code, "name": "Снежная ночь",
-                         "description": "Синтетическое описание сюжета.", "product_id": product})
+                         "description": "Синтетическое описание сюжета.", "product_id": product,
+                         "require_creative_choice": creative, "narration": "Тестовая реплика.",
+                         "voice_reference": "rehearsal-voice", "voice_model": "s3-pro"})
     stand.create("moroz_story_example", {"story_id": story, "name": "Пример",
                  "public_url": "https://example.com/moroz.mp4"})
     for kind, event in (("telegram", telegram), ("max_bot", max_bot)):
-        verify(stand, cash, operator, kind, event, code, suffix)
+        verify(stand, cash, operator, kind, event, code, suffix, agent, creative)
 
 
 if __name__ == "__main__":
