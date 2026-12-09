@@ -18,6 +18,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API = "https://api.telegram.org"
 SENDS = {"sendMessage", "sendPhoto", "sendVideo", "sendVideoNote", "sendVoice", "sendDocument", "editMessageMedia"}
+READS = {"getMe", "getFile", "getMyDescription", "getWebhookInfo", "getUserProfilePhotos"}
 LIMIT = 64 * 1024 * 1024
 
 
@@ -85,6 +86,12 @@ class TelegramRelay:
     def poll(self):
         while True:
             try:
+                if Path("/state/outbound-only").exists():
+                    with closing(sqlite3.connect(self.queue)) as db:
+                        self.forward_pending(db)
+                    self.health = "outbound_only"
+                    time.sleep(2)
+                    continue
                 self.poll_once()
                 if self.health in {"telegram_401", "telegram_403", "telegram_409"}:
                     return
@@ -184,7 +191,16 @@ class TelegramRelay:
                 if not self.allows(chat_id(body, content_type)):
                     return 403, "application/json", b'{"ok":false,"description":"Chat is outside the configured relay scope"}'
                 headers["Content-Type"] = content_type
-            elif method != "GET" or operation not in {"getMe", "getFile"}:
+            elif operation in READS:
+                if method == "POST":
+                    size = int(request.headers.get("Content-Length", "0"))
+                    if not 0 <= size <= 4096:
+                        raise ValueError("Invalid request size")
+                    body = request.rfile.read(size)
+                    headers["Content-Type"] = request.headers.get(
+                        "Content-Type", "application/x-www-form-urlencoded"
+                    )
+            else:
                 return 403, "application/json", b'{"ok":false,"description":"Unsupported operation"}'
             url = f"{API}/bot{self.token}/{operation}"
             if target.query:
