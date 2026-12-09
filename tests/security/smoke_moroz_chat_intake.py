@@ -86,7 +86,25 @@ def payment(stand, cash, operator, sale_id, event_path, event, account, stamp, s
     expect_error(409, lambda: cash.post(base + "/commands", proof))
     stand.post(event_path, event(6, account, stamp, photo=True))
     assert stand.call(base)["receipt_id"] is None
-    stand.post(event_path, event(7, account, stamp, "/receipt"))
+    if kind == "telegram":
+        order, = stand.search("moroz_order", ["id"], sale_id=sale_id)
+        qr_message, = [row for row in chat if "по QR" in row["body"] and row["attachments"]]
+        external, = stand.search("chat_external_message", ["external_id"], message_id=qr_message["id"])
+        source = event(7, account, stamp)["message"]
+        callback = {
+            "update_id": 70,
+            "callback_query": {"id": f"receipt-{suffix}", "from": source["from"],
+                               "message": {"chat": source["chat"], "date": stamp, "message_id": int(external["external_id"])},
+                               "data": f"moroz:receipt:{order['id']}"},
+        }
+        stale = {**callback, "callback_query": {**callback["callback_query"],
+                 "id": f"stale-receipt-{suffix}", "data": f"moroz:receipt:{order['id'] + 1}"}}
+        assert stand.post(event_path, stale)["ok"]
+        assert not stand.search("moroz_order", ["receipt_pending"], id=order["id"])[0]["receipt_pending"]
+        assert stand.post(event_path, callback)["ok"]
+        assert stand.search("moroz_order", ["receipt_pending"], id=order["id"])[0]["receipt_pending"]
+    else:
+        stand.post(event_path, event(7, account, stamp, "/receipt"))
     stand.post(event_path, event(8, account, stamp, photo=True))
     stand.post(event_path, event(8, account, stamp, photo=True))
     received = stand.call(base)
@@ -138,19 +156,35 @@ def verify(stand, cash, operator, kind, event, story_code, suffix, agent=None, c
     })
     channel = stand.create("moroz_channel", {
         "name": f"{kind} fixture {suffix}", "connector_id": connector, "active": True,
-        "start_video": kind == "telegram",
+        "start_video": kind == "telegram", "catalog_key": suffix,
     })
     stamp = int(time.time())
     account = 10000000 + 2 * int(suffix, 16) + (kind == "max_bot")
     path = f"/chat/webhook/{webhook}/{connector}"
     first_command = "/start" if kind == "telegram" else "/video"
+    first = event(1, account, stamp, first_command)
+    assert stand.post(path, first)["ok"] and stand.post(path, first)["ok"]
+    select = event(3, account, stamp, f"/story {story_code}")
+    if kind == "telegram":
+        draft, = stand.search("moroz_order", ["id", "chat_id"], channel_id=channel)
+        messages = stand.call(f"/chats/{draft['chat_id']['id']}/messages")["data"]
+        card, = [row for row in messages if " · 700 ₽" in row["body"]]
+        assert card["attachments"] and not card["send_failed"], card
+        source = first["message"]
+        select = {
+            "update_id": first["update_id"] + 20,
+            "callback_query": {"id": f"fixture-{suffix}", "from": source["from"],
+                               "message": {"chat": source["chat"], "date": stamp, "message_id": 1000},
+                               "data": f"moroz:story:{draft['id']}:{story_code}"},
+        }
     for payload in [
-        event(1, account, stamp, first_command), event(1, account, stamp, first_command),
-        event(2, account, stamp, "/video"), event(3, account, stamp, f"/story {story_code}"),
+        event(2, account, stamp, "/video"), select,
         event(4, account, stamp, photo=True), event(4, account, stamp, photo=True),
         event(5, account, stamp, "/done"),
     ]:
         assert stand.post(path, payload)["ok"]
+    if kind == "telegram":
+        assert stand.post(path, select)["ok"]
     order, = stand.search("moroz_order", ["id", "sale_id", "chat_id", "state", "materials_ready"], channel_id=channel)
     assert order["state"] == "materials" and order["materials_ready"]
     sale_id = order["sale_id"]["id"]
@@ -160,7 +194,7 @@ def verify(stand, cash, operator, kind, event, story_code, suffix, agent=None, c
     assert file["public"] is False and file["mimetype"] == "image/png"
     messages = stand.call(f"/chats/{order['chat_id']['id']}/messages")["data"]
     replies = [row for row in messages if (row.get("author") or {}).get("type") == "user"]
-    assert len(replies) == 5 and not any(row["send_failed"] for row in replies)
+    assert len(replies) == (7 if kind == "telegram" else 5) and not any(row["send_failed"] for row in replies)
     assert any("https://example.com/moroz.mp4" in row["body"] for row in replies)
     example_event = event(20, account, stamp, "/examples")
     assert stand.post(path, example_event)["ok"]
@@ -277,7 +311,7 @@ def main():
     units = stand.post("/auto/uom/search", {"fields": ["id"], "limit": 1})["data"]
     product = stand.create("products", {"name": f"Fixture {suffix}", "type": "service",
                           "list_price": 700, "uom_id": units[0]["id"]})
-    story = stand.create("moroz_story", {"code": code, "name": "Снежная ночь",
+    story = stand.create("moroz_story", {"code": code, "name": "Снежная ночь", "catalog_key": suffix,
                          "description": "Синтетическое описание сюжета.", "product_id": product,
                          "require_creative_choice": creative, "narration": "Тестовая реплика.",
                          "voice_reference": "rehearsal-voice", "voice_model": "s3-pro"})
